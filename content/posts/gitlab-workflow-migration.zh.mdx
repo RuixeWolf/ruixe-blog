@@ -1,0 +1,198 @@
+---
+title: 自部署 GitLab：从仓库搬家到工作流搬家
+description: 记录把 67 个仓库从旧 Git 服务器迁到自部署 GitLab，再把 Issue、分支、流水线、部署门禁和回滚逐步搬进 GitLab 的实践，包括隔离部署、存储迁移、备份告警、Runner 调优与踩坑复盘。
+publishedTime: '2026-12-18'
+category: devops
+tags:
+  - gitlab
+  - docker
+  - ci-cd
+---
+
+起因是旧 Git 服务器只有一个共享 SSH 账号，上面放着 67 个仓库。没有 Web 界面，没有 Issue，也没有 CI。发版靠本地合并分支、推代码、再 SSH 到服务器手动构建；出了问题就 checkout 一个旧提交。
+
+团队另有一台云服务器，一直在跑测试服务，系统盘不大，另外挂了一块数据盘。12 月 1 日，我把 GitLab 加在这台机器上，把这些仓库迁了过去，旧服务器转成只读保留。
+
+仓库搬完花了一个下午。后面一周多反而更费劲：把 Issue、分支、流水线和发布门禁也搬进 GitLab，这篇文章记这两段过程。
+
+## 先把服务跑起来
+
+机器上原本就有测试服务在跑，不能动。所以部署时先做隔离：数据全放数据盘，GitLab 容器限内存，Web 只绑宿主回环，TLS 和入口交给宿主 Nginx。
+
+选容器而不是 Omnibus 直装，是因为宿主 Nginx 已经占了 80/443，Omnibus 自带的会打架；容器也方便限内存、回滚版本。
+
+数据盘格式化成 ext4 挂到 `/data`，加了 4 G swap。Docker 数据也迁到 `/data`：停掉原有服务、`rsync`、改 `data-root`、重启。测试服务因此断了一两分钟，这是提前评估过的。
+
+迁完发现镜像层不在 `data-root`。Docker 29 用 containerd snapshotter，镜像实际落在 `/var/lib/containerd`；GitLab 镜像解压后 5 GiB 多，根盘很快见底。只能再迁一次，把 containerd 数据也放到 `/data`，再用 bind mount 挂回原路径。这个坑后来写进了危险区清单：两处都别再改回去。
+
+GitLab 用 Docker Compose 跑单容器，版本钉在 `19.6.2-ce.0`。镜像站上浮动 tag 有缓存偏差，`latest` 不可信，镜像从团队配置的源拉取。核心配置大概是这样：
+
+```yaml
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:19.6.2-ce.0
+    hostname: gitlab.example.com
+    restart: always
+    mem_limit: 9g
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'https://gitlab.example.com'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        gitlab_rails['trusted_proxies'] = ['127.0.0.1', '172.16.0.0/12']
+        nginx['listen_port'] = 80
+        nginx['listen_https'] = false
+    ports:
+      - '127.0.0.1:8080:80'
+      - '0.0.0.0:2222:22'
+    volumes:
+      - /data/gitlab/config:/etc/gitlab
+      - /data/gitlab/data:/var/opt/gitlab
+      - /data/gitlab/logs:/var/log/gitlab
+```
+
+第一次 `reconfigure` 撞了两个坑。19.6 移除了内置 Grafana 和 exporter 的配置项，旧模板里的键会让容器反复重启；`trusted_proxies` 里写了 `'::1'`，启动时抛 `AddressFamilyError`，数据库迁移都过不去。删掉这两处才起来。
+
+宿主 Nginx 负责 TLS 和反代，`client_max_body_size` 设为 0，因为旧仓库里有个上百 MB 的二进制文件。证书用 Certbot 签发并自动续期。健康检查的 `start_period` 给了 600 秒，首次启动要跑数据库迁移，急不得。
+
+还有个反直觉的点：`/-/health` 从公网访问返回 404，只对白名单 IP 返回 `GitLab OK`，后来对外探活改用 `/users/sign_in`。
+
+Docker 发布的端口会绕过 ufw。所以容器 80 只绑回环，Git SSH 单独开 2222，云厂商安全组是最后一道门。注册关闭，2FA 强制，新项目默认私有。
+
+## 67 个仓库
+
+迁移前先冻结旧服务器，防止迁移窗口里有人推东西。旧仓库有真 bare，也有目录里套 `.git` 的伪 bare，还有不少 `HEAD` 指向不存在的 `master`。按 `is-bare` 扫会漏，只能按显式清单逐仓处理。
+
+流程是 `clone --mirror` 再推。`--mirror` 会把 `refs/remotes` 也带上，GitLab 拒绝 hidden ref，后来改成显式推 heads 和 tags。另一个坑是默认分支：项目默认分支设了 `main` 但分支还不存在时，push 会被 pre-receive 当成删除默认分支。顺序得改成先建项目、推送、从真实 tip 建 `main`、再设默认。
+
+迁完逐仓比对 `(ref, SHA)`，全部一致。本机几十个仓库的 remote 也批量切了；切换前备份原地址，脚本不 fetch、不动工作区。还有几条只在本地、从来没推过的提交，以及两个没有提交历史的工程，按约定留给我手动处理，没有强行迁。
+
+旧服务器没下线，只读保留，迁移用的 mirror 也留在数据盘上。
+
+第二天一早，所有项目都挂着红色 Failed。和迁移数据无关：实例级 Auto DevOps 开着，push 时每个分支都生成了流水线，一共 198 条，但 Runner 还没装，作业 pending 两小时后全失败。关掉 Auto DevOps 和 shared runner，清掉流水线才恢复。迁移前应该先关掉这类自动行为。
+
+## 备份、告警和邮件
+
+备份每天 02:00 跑，数据和配置各留 7 份。配置包里有 `gitlab-secrets.json`；恢复时只恢复数据不恢复配置，2FA、CI 变量这些都会对不上。
+
+备份和 GitLab 在同一块盘上，只能防误删，防不了机器故障。这个风险明确接受，异地副本一直没做。
+
+告警每 6 小时检查磁盘、容器、健康接口、Runner 心跳和证书，异常发到 IM 群。第一版误报过一次：Runner 心跳用了 `/runners/all`，19.6 的列表里没有 `contacted_at`，脚本以为 Runner 从没连上；改成逐个查询就好了。
+
+出站邮件也卡了一阵。默认没有可用发信通道，换成内部邮箱的 SMTP 才能发通知。465 端口是隐式 TLS，`smtp_tls` 和 `starttls_auto` 两个开关配错就报错；`gitlab_email_from` 还得和认证账号一致。
+
+配完第一封测试邮件进了外部邮箱的垃圾箱。查下来域名只有 SPF，没有 DKIM/DMARC，不是 SMTP 配错；先接受了，根治要动 DNS 和邮箱后台。
+
+从部署开始，我还在维护一个文档仓库：服务器现状、危险区、Runbook、故障排查、路线图，外加一个给 AI Agent 的操作契约 `AGENTS.md`。一部分文件由脚本从服务器实时生成，手改会被覆盖。后来让 AI 参与运维，这份文档确实省了事：它不知道哪些目录不能碰，`AGENTS.md` 里写着。
+
+## 服务上线了，流程没变
+
+GitLab 能用了，研发流程还是老样子：需求记在 IM 任务里，代码在 `dev` 上改，手工合并到 `test` 推旧服务器，测试服手工部署；上生产前再手工构建、上传。
+
+这套流程最大的问题是不可回放。一个需求对应的提交、部署的版本、测试结论，分散在 IM、聊天记录和某台机器的 shell 历史里；生产发布没有备份，也没有正式的回滚入口。
+
+目标是把这些都搬进 GitLab：需求进 Issue，状态用标签和看板，测试和生产由流水线部署，回滚用 Environments 和 tag。
+
+方案得按免费版的边界来。CE Free 没有 Epic、scoped labels、Protected Environments、Deployment Approvals、Code Owners、Merge Trains，组看板只有一个，创建看板的 API 在免费版还返回 404。跨仓库需求只能用“一个 Issue 加相关 MR 和提交”来拼；生产审批只能靠保护分支、保护变量和 manual Job。
+
+另一个限制是人手少，GitLab、Runner、测试环境全在同一台机器上。生产库是云数据库，Prisma 迁移不能自动回滚；前端发到对象存储，没有 CDN。方案只能往轻量、可回放的方向做。
+
+定稿前先做了一轮只读勘察：GitLab 版本、Runner 状态、测试服的分支和部署脚本、生产服的 Node/pnpm 和 `pg_dump` 版本、数据库版本、对象存储响应头、两个仓库的分支关系。结果直接改了两处：生产服的 `pg_dump` 14.24 比数据库 17.4 低，必须先装 17 的客户端；前端发布脚本是“先清空 bucket 再上传”，开生产自动部署前必须改成原子发布。
+
+实施分四步：先建需求项目、标签、看板和分支归一；再接测试环境自动部署；然后做生产门禁；最后收尾文档。先在测试环境跑顺，再碰生产。
+
+## Issue、状态和批次
+
+建了一个只放 Issue 和 Wiki 的需求项目，两个模板：需求、缺陷。模板末尾放一行 quick action，创建 Issue 时自动打 `status::待开发` 和 `type::需求`（或 `type::缺陷`）标签。
+
+状态标签五个：待开发、开发中、开发完成、待测试、待上线。看板五列，每列绑一个状态。免费版没有 scoped labels，状态互斥靠拖拽：从“开发完成”拖到“待测试”，旧标签会被移除。侧栏直接加标签或用 `/label` 不会移除旧状态，所以约定改状态只拖看板。
+
+一个需求的路径大致是：建 Issue，在 `dev` 提交；开发完拖到开发完成、加进本批 Milestone；批次 MR 合入 `test` 后拖到待测试；验收通过拖到待上线；合入 `main`、生产验收后再关闭。
+
+“开发完成”的意思是代码在 `dev`、等批次，不是可以测了。关闭 Issue 只代表已上线，所以提交信息不写 `Closes`，批次 MR 只写 `Refs`。
+
+批次用组 Milestone，命名 `YYYY-MM-DD 批次`，部署成功后给更新的仓库打 `batch-YYYY-MM-DD` tag。生产阻塞缺陷走 hotfix 单发：从 `main` 拉分支、MR 回 `main`，部署后回灌 `dev` 和 `test`，不占批次。
+
+跨前后端的需求只建一个 Issue，前后端提交时写 `Refs team/workflow#123`，批次 MR 里逐行列引用。
+
+## 分支和发布
+
+长期分支只留 `main`、`test`、`dev`，没有 feature 分支。日常直接提交 `dev`，一批做完用 `dev→test` 的批次 MR 上测试。团队就一两个人，逐需求 MR 的成本高于收益；前后端同一个需求如果各开 feature 分支，也容易出现一端改了一端没改。
+
+代价是 `dev` 必须始终是“能进下一批”的状态。
+
+分支归一是一次性做的：`main` 统一到生产分支 tip，`test` 和 `dev` 归到测试分支，旧 tip 确认都可达后删掉历史分支。保护规则：`main`/`test` 禁止直推，只能 MR 合并；`dev` 允许 Maintainer 直推；开启 Pipelines must succeed；关掉合并后删除源分支，否则批次 MR 会删掉 `dev`/`test`。
+
+生产发布顺序靠约定：后端先合、前端紧跟；整个 Milestone 的 Issue 都到待上线才提 `test→main`。
+
+## CI 和部署
+
+Runner 是同机 Docker executor，两个 group runner。`run_untagged=false`，shared runner 和 Auto DevOps 都继续关着。全局 `concurrent=2`；主项目的 runner 一开始 `limit=1`，后来改成 2，前后端可以并行，另一个组保持 1。
+
+调过几次参数。`pull_policy` 默认 `always`，而 `node:26` 是移动 tag，每次作业重拉镜像约 5 分钟；改成 `if-not-present` 后命中本地缓存。前端 `vue-tsc` 在 2 GiB 容器里稳定 OOM，作业内存升到 3 GiB，加 `NODE_OPTIONS=--max-old-space-size=2048`。Node 26 没有 corepack，pnpm 版本从 `package.json` 的 `packageManager` 读取。
+
+后端不在 CI 里构建产物，CI 只做类型检查、单测和可构建性验证，实际部署由服务器上的 `deploy.sh` 完成，避免 CI 和服务器 Node 版本、原生模块 ABI 不一致。前端在 CI 构建 `dist`，打成 tar 流通过 SSH 交给服务器。
+
+测试环境部署时，后端先备份测试库，再由服务器上的 `deploy.sh` 做安装、Prisma 迁移、构建、pm2 重启和健康检查；前端是 tar 流解包，校验 `build-info`，再 `rsync` 覆盖。部署脚本会输出 `DEPLOYED_SHA`，CI 断言它和提交一致；前端的 `build-info` 里也写了 commit，smoke 直接断言线上就是这次提交。这套跑通之后，合并到 `test` 就自动部署，部署 Job 几十秒完成。
+
+CI 关键规则大致是：
+
+```yaml
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|test|main)$/'
+
+deploy:production:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      changes:
+        - prisma/migrations/**/*
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      when: on_success
+
+deploy:production:migration:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      changes:
+        - prisma/migrations/**/*
+      when: manual
+```
+
+部署用 SSH forced command。CI 的 key 在 `authorized_keys` 里限定成 `restrict,command="/usr/local/sbin/app-ci-deploy"`，脚本由 root 所有，运行身份是普通用户。它只接受白名单动作，校验 40 位 SHA 和“SHA 必须已合入目标分支”。
+
+负向测试的结果：坏 SHA 返回 exit 2，生产服调用测试动作返回 exit 3，未合入的 SHA 返回 exit 12，生产库缺迁移返回 exit 13。
+
+从那以后，生产发布只走 GitLab 流水线或受控脚本，人工不再 SSH 到生产服执行 `git`、`pnpm`、`pm2`。
+
+生产门禁有两层。流水线层，含 `prisma/migrations` 的提交只生成 manual 部署 Job；服务器层，自动部署前查生产库的 `_prisma_migrations`，缺迁移就拒绝。第二层救过一次：生产从十月起没更新过，追赶发布时迁移早就埋在 `main` 历史里，GitLab 的 `changes` 判不出“有迁移”，生成了自动 Job。取消后改用人工 migration 动作，先 dump 再部署。之后守卫从看 diff 改成查库。
+
+前端发布从“先清空 bucket”改成快照、先传静态资源、最后传 `index.html`、再清理旧对象；发布工件保留 30 天，回滚用旧 Job 或快照 `--rollback`。回滚入口统一走 GitLab：测试和生产后端用 Run pipeline 加 `ROLLBACK_SHA`，前端重跑旧部署 Job。
+
+## 踩过的坑
+
+最花时间的是细节，前端部署后 403/500：部署脚本的 `umask 027` 把解包文件缩成 640/750，Nginx worker 读不到；临时目录还建在 root 所有的 `/var/www` 下，普通用户不可写，后来改到 `/tmp`。
+
+CI 里 `prisma generate --sql` 需要真实数据库，占位的 `DATABASE_URL` 直接报 P1000；改成普通 generate，`--sql` 留到服务器 `migrate deploy`。`pnpm test -- --ci` 会被 jest 当成文件名 pattern；前端 `auto-imports.d.ts`、`components.d.ts` 没入库，干净 clone 下 `vue-tsc` 直接失败。
+
+同步脚本时 PowerShell 管道会加 `\r`，Linux 报 `$'\r': command not found`。GitLab 的 masked 变量对字符集有要求，对象存储的 AK 这类值会被拒。protected 变量也不是“`dev` 读不到”，`dev` 也是保护分支。回滚到太旧的 SHA 还会替换掉 `deploy.sh` 自己，所以回滚目标必须包含加固后的脚本。
+
+## 文档和 AI
+
+`AGENTS.md` 不是摆设。危险区、必须问人的操作、验证命令都写在里面；会变的数字由脚本生成，人和 AI 读同一份。后来做了个测试：给一个零上下文的子代理 5 分钟，只读文档，回答五个发布和回滚场景。五个都答出来了，也暴露了四处文档不一致。补齐后文档才算能交接。
+
+这套文档是边做边补出来的。
+
+到现在还是“AI 执行、人验收”。Agent 能拆方案、写脚本、跑只读检查；但一条命令该不该在真实环境执行、迁移失败怎么回滚，仍然是人判断。规则写得很直白：读不到凭据就停下来问，删数据前确认备份，说不清回滚方式就不要做。
+
+## 现在
+
+实例现在有七十来个项目、两个 runner，日常在跑的是主项目的流水线。生产在 12 月 7 日做了自十月以来的第一次更新：补上了 8 个功能提交和一个数据库迁移，后端走人工确认的迁移发布，前端自动原子发布，前后端回滚演练都做了。
+
+12 月 8 日把 runner 的 `limit` 从 1 调到 2，前后端同时触发，两条流水线总耗时从约 1320 秒降到 1060 秒，快了约 20%。代价是 CPU 争抢：前端 verify 从 719 秒涨到 906 秒，后端从 280 秒涨到 461 秒。load 峰值 5.05，可用内存最低 5.75 GiB，没有 OOM，先观察一周。
+
+这套东西不完美：备份同机同盘，CI 和测试环境抢资源，`dev` 直推靠纪律。还有 deploy 偶尔重叠、API token 会过期、域名缺 DKIM/DMARC、测试工作流仓库没迁、迁移不兼容时回滚要停机。都是知道但暂时没做的。
+
+回看这次，有几件事可以第一天就做对。先确认 Docker 两处存储位置，迁移前关 Auto DevOps 和 shared runner；生产门禁从第一天就以数据库状态为准，备份从第一天考虑异地。每条背后都有一次返工。
+
+自部署本身不难，一个下午能跑起来；难的是让团队换一种工作方式。现在改一行代码到生产上线，每一步在 GitLab 里都有记录：Issue、提交、流水线、部署 SHA、回滚版本。对一两个人的团队，这比“记住昨晚在哪台机器上做过什么”强不少。

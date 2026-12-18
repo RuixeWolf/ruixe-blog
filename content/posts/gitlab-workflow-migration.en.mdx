@@ -1,0 +1,198 @@
+---
+title: 'Self-Hosting GitLab: From Migrating Repositories to Migrating Workflows'
+description: How I moved 67 repositories from an old Git server to self-hosted GitLab, then moved the team's issues, branching, pipelines, deployment gates, and rollbacks into GitLab as well — covering isolated deployment, storage migration, backups and alerting, Runner tuning, and lessons learned.
+publishedTime: '2026-12-18'
+category: devops
+tags:
+  - gitlab
+  - docker
+  - ci-cd
+---
+
+The whole thing started because the old Git server had only one shared SSH account, with 67 repositories on it. No web UI, no Issues, and no CI. Releases meant merging branches locally, pushing code, then SSHing into the server to build by hand; when something went wrong, we checked out an old commit.
+
+The team had another cloud server that was already running test services. Its system disk was small, and it had a separate data disk attached. On December 1, I added GitLab to that machine, migrated the repositories over, and kept the old server around in read-only mode.
+
+Moving the repositories took an afternoon. The next week or so turned out to be more work: moving the Issues, branches, pipelines, and release gates into GitLab as well. This post covers both phases.
+
+## Get the Service Running First
+
+The machine already had test services running, and they couldn't be disturbed. So the first thing was isolation: all data on the data disk, a memory limit on the GitLab container, the web port bound only to the host loopback, and TLS and the ingress left to the host's Nginx.
+
+I chose the container over a direct Omnibus install because the host Nginx already occupied 80/443 and Omnibus's bundled Nginx would have conflicted with it; containers also make it easy to cap memory and roll back versions.
+
+The data disk was formatted as ext4 and mounted at `/data`, and I added 4 GB of swap. Docker's data was moved to `/data` too: stop the existing services, `rsync`, change `data-root`, restart. The test services were down for a minute or two because of this; that had been assessed in advance.
+
+After the move, I found that the image layers were not under `data-root`. Docker 29 uses the containerd snapshotter, so the images actually lived in `/var/lib/containerd`; the GitLab image is over 5 GiB unpacked, and the root disk was running out fast. I had to move it a second time, putting the containerd data on `/data` as well and bind-mounting it back to the original path. That pitfall later went into the danger-zone checklist: don't change either location back.
+
+GitLab runs as a single container via Docker Compose, with the version pinned at `19.6.2-ce.0`. Floating tags on the mirror have caching skew, so `latest` is not trustworthy; the image is pulled from the registry configured by the team. The core configuration looks roughly like this:
+
+```yaml
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:19.6.2-ce.0
+    hostname: gitlab.example.com
+    restart: always
+    mem_limit: 9g
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'https://gitlab.example.com'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        gitlab_rails['trusted_proxies'] = ['127.0.0.1', '172.16.0.0/12']
+        nginx['listen_port'] = 80
+        nginx['listen_https'] = false
+    ports:
+      - '127.0.0.1:8080:80'
+      - '0.0.0.0:2222:22'
+    volumes:
+      - /data/gitlab/config:/etc/gitlab
+      - /data/gitlab/data:/var/opt/gitlab
+      - /data/gitlab/logs:/var/log/gitlab
+```
+
+The first `reconfigure` hit two pitfalls. 19.6 removed the built-in Grafana and exporter configuration keys, and keys from the old template made the container restart in a loop; `trusted_proxies` included `'::1'`, which threw an `AddressFamilyError` at startup and stopped even the database migration from getting through. Removing both was what finally got it up.
+
+The host Nginx handles TLS and reverse proxying, with `client_max_body_size` set to 0 because one of the old repositories contains a binary file over a hundred MB. Certificates are issued and auto-renewed by Certbot. The health check's `start_period` is 600 seconds; the first start has to run the database migration, so there's no rushing it.
+
+Another counterintuitive point: `/-/health` returns 404 from the public internet and only returns `GitLab OK` to allowlisted IPs, so external liveness probes were later switched to `/users/sign_in`.
+
+Ports published by Docker bypass ufw. So the container's port 80 is bound only to loopback, Git SSH is opened separately on 2222, and the cloud provider's security group is the last gate. Registration is closed, 2FA is enforced, and new projects are private by default.
+
+## The 67 Repositories
+
+Before migrating, I froze the old server to keep anyone from pushing during the migration window. The old repositories included real bare repos, fake bare ones with a `.git` directory inside, and quite a few whose `HEAD` pointed at a nonexistent `master`. Scanning by `is-bare` would miss some, so they had to be handled one by one from an explicit list.
+
+The process was `clone --mirror`, then push. `--mirror` brings along `refs/remotes` too, and GitLab rejects hidden refs, so it was changed to explicitly pushing heads and tags. Another pitfall was the default branch: when a project's default branch is set to `main` but that branch doesn't exist yet, the push is treated by pre-receive as deleting the default branch. The order had to change to: create the project, push, create `main` from the real tip, then set the default.
+
+After the migration, I compared `(ref, SHA)` repository by repository; everything matched. The remotes of the dozens of local repositories were switched in bulk too; the original URLs were backed up first, and the script neither fetches nor touches the working tree. A few commits that existed only locally and had never been pushed, plus two projects with no commit history, were left for me to handle manually as agreed; they were not forced through.
+
+The old server was not decommissioned; it was kept read-only, and the mirrors used for the migration are still on the data disk.
+
+The next morning, every project was showing a red Failed. It had nothing to do with the migrated data: instance-level Auto DevOps was on, so every branch got a pipeline on push, 198 of them in total, but no Runner was installed yet; the jobs sat pending for two hours and then all failed. Turning off Auto DevOps and the shared runner and clearing the pipelines fixed it. Automatic behaviors like these should be turned off before migrating.
+
+## Backups, Alerting, and Email
+
+Backups run daily at 02:00, keeping 7 copies each of the data and the configuration. The configuration archive contains `gitlab-secrets.json`; if a restore brings back only the data and not the configuration, things like 2FA and CI variables won't match up.
+
+The backups and GitLab are on the same disk, so they only protect against accidental deletion, not against machine failure. That risk is explicitly accepted; off-site copies were never set up.
+
+Alerting checks disk, the container, the health endpoint, Runner heartbeats, and certificates every 6 hours, sending anomalies to the IM group. The first version had one false alarm: the Runner heartbeat used `/runners/all`, whose list in 19.6 has no `contacted_at`, so the script thought the Runner had never connected; switching to querying them one by one fixed it.
+
+Outbound email was stuck for a while too. There was no usable sending channel by default; notifications only worked after switching to the internal mail server's SMTP. Port 465 is implicit TLS, and getting the two switches `smtp_tls` and `starttls_auto` wrong causes errors; `gitlab_email_from` also has to match the authenticating account.
+
+After configuring it, the first test email went to the spam folder of the external mailbox. The check showed the domain only had SPF, no DKIM/DMARC, so it wasn't an SMTP misconfiguration; I accepted it for now, since fixing it properly would mean changing DNS and the mail admin settings.
+
+Since the deployment, I've also been maintaining a documentation repository: current server state, danger zones, runbooks, troubleshooting, a roadmap, plus an operating contract for AI agents, `AGENTS.md`. Some of the files are generated live from the server by scripts, so manual edits get overwritten. Later, when I brought AI into operations, this documentation really paid off: it doesn't know which directories it must not touch, and `AGENTS.md` tells it.
+
+## The Service Is Live; the Workflow Isn't
+
+GitLab was usable, but the development workflow was the same as ever: requirements were recorded in IM tasks, code was changed on `dev`, manually merged into `test` and pushed to the old server, and deployed to the test server by hand; before production, everything was built and uploaded by hand again.
+
+The biggest problem with this workflow is that it can't be replayed. The commits for a requirement, the deployed version, and the test results are scattered across IM, chat logs, and some machine's shell history; production releases have no backup and no official rollback entry point.
+
+The goal was to move all of it into GitLab: requirements into Issues, status tracked with labels and a board, test and production deployed by pipelines, and rollbacks handled with Environments and tags.
+
+The plan had to fit within the free tier's limits. CE Free has no Epics, scoped labels, Protected Environments, Deployment Approvals, Code Owners, or Merge Trains; there's only one group board, and the API for creating a board still returns 404 on the free tier. Cross-repository requirements can only be pieced together as "one Issue plus the related MRs and commits"; production approval can only rely on protected branches, protected variables, and manual jobs.
+
+Another constraint was having very few people: GitLab, the Runner, and the test environment are all on the same machine. The production database is a cloud database, Prisma migrations can't roll back automatically, and the frontend is published to object storage with no CDN. The plan could only move in a lightweight, replayable direction.
+
+Before finalizing, I did a round of read-only reconnaissance: the GitLab version, Runner status, the test server's branches and deploy scripts, the production server's Node/pnpm and `pg_dump` versions, the database version, the object storage response headers, and the branch relationship between the two repositories. The results directly changed two things: the production server's `pg_dump` 14.24 was older than the database's 17.4, so the v17 client had to be installed first; and the frontend release script "empties the bucket, then uploads", which had to become atomic publishing before production auto-deploy could be enabled.
+
+Implementation was split into four steps: first set up the requirements project, labels, board, and branch normalization; then hook up automatic test-environment deployment; then build the production gates; finally wrap up the documentation. Get it working smoothly in test first, then touch production.
+
+## Issues, Status, and Batches
+
+I created a requirements project that holds only Issues and a Wiki, with two templates: requirement and bug. At the end of each template is a line of quick actions, so creating an Issue automatically applies the `status::待开发` and `type::需求` (or `type::缺陷`) labels.
+
+There are five status labels: 待开发 (to be developed), 开发中 (in development), 开发完成 (development complete), 待测试 (to be tested), and 待上线 (to be released). The board has five columns, each bound to one status. The free tier has no scoped labels, so mutual exclusion of statuses depends on dragging: drag from “开发完成” to “待测试” and the old label is removed. Adding a label directly in the sidebar or with `/label` does not remove the old status, so the convention is to change status only by dragging on the board.
+
+A requirement's path looks roughly like this: create an Issue, commit on `dev`; when development is done, drag it to 开发完成 and add it to this batch's Milestone; after the batch MR is merged into `test`, drag it to 待测试; once acceptance passes, drag it to 待上线; close it after it's merged into `main` and accepted in production.
+
+“开发完成” means the code is on `dev` and waiting for a batch, not that it's ready to test. Closing an Issue only means it has gone live, so commit messages don't use `Closes`, and batch MRs only use `Refs`.
+
+Batches use group Milestones named `YYYY-MM-DD 批次`, and after a successful deployment the updated repositories are tagged `batch-YYYY-MM-DD`. Production-blocking bugs go out as individual hotfixes: branch from `main`, open an MR back to `main`, and after deployment merge back into `dev` and `test`; they don't take up a batch.
+
+Requirements that span frontend and backend get only one Issue; both sides write `Refs team/workflow#123` in their commits, and the batch MR lists the references line by line.
+
+## Branches and Releases
+
+Only `main`, `test`, and `dev` remain as long-lived branches; there are no feature branches. Day-to-day work commits straight to `dev`, and once a batch is done, a `dev→test` batch MR moves it to test. The team has just one or two people, so a per-requirement MR costs more than it returns; and if frontend and backend open separate feature branches for the same requirement, it's easy to end up with one side changed and the other not.
+
+The price is that `dev` must always stay in a state that "can go into the next batch".
+
+Branch normalization was done in one pass: `main` was unified on the production branch tip, `test` and `dev` on the test branch, and the old branches were deleted once all old tips were confirmed reachable. Protection rules: direct pushes to `main`/`test` are forbidden, MR merges only; Maintainers may push directly to `dev`; Pipelines must succeed is enabled; and "delete source branch after merge" is turned off, or batch MRs would delete `dev`/`test`.
+
+Production release order relies on convention: backend merges first, frontend follows right after; `test→main` is only opened once every Issue in the Milestone has reached 待上线.
+
+## CI and Deployment
+
+The Runner is a Docker executor on the same machine, with two group runners. `run_untagged=false`, and both the shared runner and Auto DevOps stay off. Global `concurrent=2`; the main project's runner started at `limit=1` and was later raised to 2 so frontend and backend can run in parallel, while the other group stays at 1.
+
+A few parameters were tuned. `pull_policy` defaults to `always`, and `node:26` is a moving tag, so every job re-pulled the image, about 5 minutes each time; switching to `if-not-present` hits the local cache. The frontend's `vue-tsc` reliably OOMs in a 2 GiB container, so the job memory was raised to 3 GiB with `NODE_OPTIONS=--max-old-space-size=2048`. Node 26 has no corepack, so the pnpm version is read from `packageManager` in `package.json`.
+
+The backend doesn't build artifacts in CI; CI only runs type checks, unit tests, and a buildability check, and the actual deployment is done by `deploy.sh` on the server, avoiding a mismatch in Node version or native module ABI between CI and the server. The frontend builds `dist` in CI and streams it as a tar over SSH to the server.
+
+On test-environment deployment, the backend first backs up the test database, then the server's `deploy.sh` handles install, Prisma migration, build, pm2 restart, and health check; the frontend unpacks the tar stream, verifies `build-info`, and then overwrites with `rsync`. The deploy script prints `DEPLOYED_SHA`, and CI asserts it matches the commit; the frontend's `build-info` also records the commit, and the smoke test directly asserts that what's live is this commit. Once this worked, merging to `test` triggered automatic deployment, with the deploy job finishing in tens of seconds.
+
+The key CI rules look roughly like this:
+
+```yaml
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH =~ /^(dev|test|main)$/'
+
+deploy:production:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      changes:
+        - prisma/migrations/**/*
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      when: on_success
+
+deploy:production:migration:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $ROLLBACK_SHA == null'
+      changes:
+        - prisma/migrations/**/*
+      when: manual
+```
+
+Deployment uses an SSH forced command. The CI key is restricted in `authorized_keys` to `restrict,command="/usr/local/sbin/app-ci-deploy"`; the script is owned by root and runs as an ordinary user. It only accepts allowlisted actions, checks for a 40-character SHA, and requires that "the SHA must already be merged into the target branch".
+
+The negative test results: a bad SHA returns exit 2, calling a test action on the production server returns exit 3, an unmerged SHA returns exit 12, and a missing migration in the production database returns exit 13.
+
+Since then, production releases only go through GitLab pipelines or controlled scripts; people no longer SSH into the production server to run `git`, `pnpm`, or `pm2`.
+
+Production gating has two layers. At the pipeline layer, commits that touch `prisma/migrations` only generate a manual deploy job; at the server layer, before an automatic deploy it checks the production database's `_prisma_migrations` and refuses if a migration is missing. The second layer saved us once: production hadn't been updated since October, and when catching up, the migrations were already buried deep in `main`'s history, so GitLab's `changes` rule couldn't tell there was "a migration" and generated an automatic job. We canceled it and switched to the manual migration action, dumping first and then deploying. After that the guard changed from looking at the diff to looking at the database.
+
+The frontend release changed from "empty the bucket first" to: take a snapshot, upload static assets first, upload `index.html` last, then clean up old objects; release artifacts are kept for 30 days, and rollback uses an old job or the snapshot's `--rollback`. Rollback entry points all go through GitLab: test and production backend use Run pipeline with `ROLLBACK_SHA`, and the frontend re-runs an old deploy job.
+
+## Pitfalls Along the Way
+
+The details ate the most time. After frontend deployment there were 403s/500s: the deploy script's `umask 027` shrank the unpacked files to 640/750, which the Nginx worker couldn't read; the temp directory was also created under the root-owned `/var/www`, not writable by an ordinary user, and was later moved to `/tmp`.
+
+In CI, `prisma generate --sql` needs a real database, and a placeholder `DATABASE_URL` immediately throws P1000; this was changed to a plain generate, leaving `--sql` to `migrate deploy` on the server. `pnpm test -- --ci` gets treated by jest as a filename pattern; the frontend's `auto-imports.d.ts` and `components.d.ts` weren't committed, so `vue-tsc` failed outright on a clean clone.
+
+When syncing scripts, the PowerShell pipeline adds `\r`, and Linux reports `$'\r': command not found`. GitLab masked variables have character-set requirements, so values like the object storage AK get rejected. And protected variables aren't "unreadable from `dev`" either, since `dev` is a protected branch too. Rolling back to a SHA that's too old also replaces `deploy.sh` itself, so the rollback target must include the hardened script.
+
+## Documentation and AI
+
+`AGENTS.md` is not decoration. Danger zones, operations that must be asked about, and verification commands are all written in it; numbers that change are generated by scripts, so humans and AI read the same source. Later I ran a test: give a zero-context subagent 5 minutes, let it read only the docs, and have it answer five release and rollback scenarios. It answered all five, and also exposed four documentation inconsistencies. Only after those were filled in could the docs really serve as a handover.
+
+This documentation was built up while doing the work.
+
+So far it's still "AI executes, human accepts". Agents can break down a plan, write scripts, and run read-only checks; but whether a command should run in the real environment and how to roll back a failed migration are still human judgments. The rules are blunt: if you can't read the credentials, stop and ask; confirm the backup before deleting data; and if you can't explain the rollback, don't do it.
+
+## Where Things Stand Now
+
+The instance now has around seventy projects and two runners, with the main project's pipelines running day to day. Production got its first update since October on December 7: 8 feature commits and a database migration were added, the backend went out through a manually confirmed migration release, the frontend auto-deployed atomically, and rollback drills were done for both frontend and backend.
+
+On December 8 I raised the runner's `limit` from 1 to 2 and triggered frontend and backend at the same time; the total time for the two pipelines dropped from about 1320 seconds to 1060 seconds, roughly 20% faster. The cost is CPU contention: frontend verify went from 719 seconds to 906 seconds, and backend from 280 seconds to 461 seconds. Peak load was 5.05, available memory dipped to a low of 5.75 GiB, there was no OOM, and I'll watch it for a week first.
+
+None of this is perfect: backups are on the same machine and disk, CI competes with the test environment for resources, and direct pushes to `dev` rely on discipline. There are also occasional overlapping deploys, API tokens that expire, missing DKIM/DMARC on the domain, an unmigrated test-workflow repository, and downtime required for rollback when a migration is incompatible. All of these are known and simply not done yet.
+
+Looking back, a few things could have been done right on day one. Confirm Docker's two storage locations first; turn off Auto DevOps and the shared runner before migrating; base the production gate on the database state from day one; and think about off-site backups from day one. Each one has a rework behind it.
+
+Self-hosting itself isn't hard; you can get it running in an afternoon. The hard part is getting the team to work a different way. Now, from changing a line of code to going live in production, every step is recorded in GitLab: Issue, commit, pipeline, deploy SHA, rollback version. For a team of one or two people, that's much better than "remembering which machine you did what on last night".

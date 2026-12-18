@@ -70,3 +70,15 @@ opencode:
   name:
     zh: OpenCode
     en: OpenCode
+gitlab:
+  name:
+    zh: GitLab
+    en: GitLab
+docker:
+  name:
+    zh: Docker
+    en: Docker
+ci-cd:
+  name:
+    zh: CI/CD
+    en: CI/CD
